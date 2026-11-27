@@ -2,25 +2,157 @@
 
 **A Multi-Objective Reinforcement Learning Model for Optimizing the Latency–Carbon Trade-off in Federated Computing**
 
-A working Python simulation and local browser console. Run experiments, compare four selection policies, replay client participation, inspect exact parameters, and export a completed run.
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+![NumPy](https://img.shields.io/badge/engine-NumPy-013243)
+![Runs offline](https://img.shields.io/badge/runs-offline%20after%20setup-success)
+![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue)
 
-## Start on Windows
+A working Python simulation and local browser console for one question: **which computers should train in each federated learning round, and how fast should they run, to keep accuracy high while cutting time, energy and CO₂?**
+
+Run experiments, compare selection policies, replay client participation, inspect exact parameters, and export a completed run.
+
+---
+
+## At a glance
+
+| | |
+|---|---|
+| **What it trains** | A real softmax classifier with sample-weighted FedAvg, on synthetic non-IID data, CPU only |
+| **Who trains** | 4 virtual clients (PC1 to PC4) whose speed and power come from wall-meter readings where available |
+| **What it compares** | All-client FedAvg, fastest two, lowest-energy two, a tabular Q-learning scheduler, and optional slack-aware power capping |
+| **What it reports** | Final accuracy, round time, energy (Wh) and CO₂ (g), with 95% confidence intervals over paired repeats |
+| **What is real vs modelled** | Accuracy comes from real training. Time, energy and CO₂ are modelled from the node profiles. Every output file labels which is which |
+
+---
+
+## Start in 3 steps
+
+### Windows
 
 1. Extract the whole project folder.
 2. Double-click **START_DEMO.bat**. The launcher reuses the installed `.venv`, or creates one using Python 3.10+ and installs NumPy and Matplotlib if needed.
-3. Keep the console window open. The browser opens automatically, normally at **http://127.0.0.1:8765/**. If that port is busy, the console prints the selected port.
-4. Choose **Quick demo**, then **Run Simulation**.
+3. Keep the console window open. The browser opens automatically, normally at **http://127.0.0.1:8765/**. If that port is busy, the console prints the selected port. Choose **Quick demo**, then **Run Simulation**.
 
-First-time dependency setup needs internet. After setup, the app and simulation work offline. `START_WINDOWS.bat` opens the same app. Linux/macOS: run `bash START_DEMO.sh` with Python 3.10+ installed.
+First-time dependency setup needs internet. After setup, the app and simulation work offline. `START_WINDOWS.bat` opens the same app.
 
-## Demonstration flow
+### Linux / macOS
 
-- **Run:** choose a preset. Progress and log messages come from the Python process.
-- **Overview:** compare final accuracy, estimated latency, energy, carbon, and target hit rate.
-- **Charts:** inspect learning progress and the latency–carbon trade-off.
-- **Client replay:** select a policy and trial, then play its recorded client selections.
-- **Parameters:** inspect exact settings for the displayed results.
-- **Export run ZIP:** retain the CSVs, charts, parameter record, offline dashboard, and log.
+```bash
+bash START_DEMO.sh
+```
+
+Needs Python 3.10+ installed.
+
+### Command line only
+
+```bash
+python run_project.py --rounds 20 --episodes 130 --repeats 5 --sensitivity 70
+```
+
+Additional flags: `--target 0.80`, `--local-epochs 2`, `--learning-rate 0.23`, `--seed 42`, `--latency-weight 0.018`, `--carbon-weight 0.32`, and `--output PATH`.
+
+---
+
+## How one round works
+
+```mermaid
+flowchart LR
+    A[Client data<br/>synthetic, non-IID] --> B{Scheduler<br/>picks clients}
+    B -->|FedAvg all 4| C[Selected clients<br/>train locally]
+    B -->|Fastest 2| C
+    B -->|Lowest-energy 2| C
+    B -->|Q-learning| C
+    C --> D[FedAvg<br/>sample-weighted average]
+    D --> E[Global model<br/>accuracy measured]
+    C --> F[Energy model<br/>active + idle + coordinator]
+    P[Optional:<br/>slack-aware power capping] -.-> F
+    F --> G[CO₂ = Wh × grid factor]
+    E --> H[(Results, charts,<br/>dashboard)]
+    G --> H
+    E -. validation accuracy .-> B
+```
+
+1. The **scheduler** picks a subset of clients (2, 3 or 4).
+2. Each selected client **trains locally** for 2 epochs on its own data.
+3. The server **averages** the weights (FedAvg).
+4. The **energy model** works out the round's time, energy and CO₂. The round lasts as long as the slowest selected client. Clients that are switched on but not training still draw idle power.
+5. The Q-learning scheduler sees only **validation** accuracy, never the test set.
+
+---
+
+## Selection policies
+
+| Policy | Picks | Idea |
+|---|---|---|
+| **FedAvg (all 4)** | Every client, every round | Best accuracy, highest energy |
+| **Fastest 2** | The two clients with the lowest estimated round time | Shortest rounds |
+| **Lowest-energy 2** | The two clients with the lowest estimated active energy | Lowest CO₂ |
+| **Q-learning** | A learned subset of 2 to 4 clients per round | A tunable trade-off between accuracy, time and CO₂ |
+| **Slack-aware power capping** (option) | Keeps the policy's clients, slows the fast ones | Fast clients finish when the slowest one does, so less energy is wasted while waiting |
+
+---
+
+## Results (full default run, 20 rounds, 5 paired repeats)
+
+Accuracy comes from real training on synthetic data. Time, energy and CO₂ are modelled.
+
+| Policy | Final accuracy | Total time | Total energy | Total CO₂ |
+|---|---:|---:|---:|---:|
+| FedAvg (all 4) | 83.92% | 338.8 s | 26.96 Wh | 18.20 g |
+| Fastest 2 | 82.31% | 254.4 s | 17.87 Wh | 12.06 g |
+| Lowest-energy 2 | 82.21% | 337.2 s | 9.40 Wh | 6.35 g |
+| Q-learning | 82.57% | 310.3 s | 15.17 Wh | 10.24 g |
+
+No policy wins on all three of accuracy, time and CO₂. The Q-learner sits between the two fixed rules.
+
+<p align="center">
+  <img src="results/tradeoff.png" alt="Accuracy against CO2 for each policy" width="48%">
+  <img src="results/cumulative_carbon.png" alt="Cumulative CO2 by round for each policy" width="48%">
+</p>
+
+### Slack-aware power capping (new)
+
+In a synchronous round every client waits for the slowest one, so fast clients run at full power and then sit idle. Capping slows each fast client so that it finishes just before the expected straggler. Every client still computes the same update, so **accuracy does not change**.
+
+How much it saves depends on how fast power rises with speed (the power-to-speed exponent). The two measured PCs imply an exponent of about 2.6. That value compares two different CPUs, so it is an estimate until one machine is measured at several speed settings.
+
+All-client FedAvg with capping. Caps are set from predicted times and aimed 10% early to absorb timing jitter. Change versus uncapped, mean over 5 paired repeats:
+
+| Power-to-speed exponent | CO₂ and energy | Round time | Accuracy |
+|---|---:|---:|---|
+| 1.0 (power grows in step with speed) | 0.0% | +0.2% | identical |
+| 1.5 | −6.4% | +0.2% | identical |
+| 2.0 | −11.9% | +0.2% | identical |
+| 2.64 (implied by PC2 vs PC3) | −17.9% | +0.2% | identical |
+| 3.0 | −20.8% | +0.2% | identical |
+
+Capping also stacks on top of selection: with the Q-learning scheduler it removes a further 6.6% to 11.7% of CO₂ (exponent 2 to 3). Dropping to the two lowest-energy clients still emits less in total, but loses 1.7 accuracy points that capping keeps.
+
+Turn it on through `FederatedRLEnv(..., slack_cap_exponent=2.0, slack_cap_margin=0.10)` or the same arguments on `simulate_round_telemetry`. Leaving `slack_cap_exponent` unset keeps the original energy model and the results above.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `slack_cap_exponent` | `None` (off) | Power-to-speed exponent of the capped clients |
+| `slack_cap_margin` | `0.0` | Aim this fraction earlier than the predicted straggler finish |
+| `slack_cap_min_speed` | `0.4` | Slowest allowed speed, as a fraction of full speed |
+| `slack_cap_oracle` | `False` | Use realised instead of predicted times (an upper bound) |
+
+---
+
+## The console
+
+| Tab | What you see |
+|---|---|
+| **Run** | Choose a preset. Progress and log messages come from the Python process |
+| **Overview** | Final accuracy, estimated latency, energy, carbon and target hit rate side by side |
+| **Charts** | Learning progress and the latency–carbon trade-off |
+| **Client replay** | Pick a policy and trial, then play its recorded client selections |
+| **Parameters** | The exact settings behind the displayed results |
+| **Export run ZIP** | The CSVs, charts, parameter record, offline dashboard and log |
+
+See `DEMO_GUIDE.md` for a short demonstration sequence.
+
+---
 
 ## Default parameters
 
@@ -41,37 +173,60 @@ Both presets use four clients, 250 training examples per client, 1,500 test exam
 
 Tabular Q-learning uses alpha 0.24, gamma 0.86, epsilon starting at 0.80 with a 0.06 floor, four training phases, and five accuracy buckets. Eleven actions select subsets of two, three, or four clients. The comparison target controls target-hit reporting. The reward has a separate 78% accuracy floor.
 
+---
+
 ## Infrastructure parameters
 
-| Client | RAM | GPU VRAM descriptor | Speed ratio | Power ratio | Idle W | Network s |
-|---|---:|---:|---:|---:|---:|---:|
-| PC1 | 8 GB | — | 1.00 | 1.00 | 7 | 0.30 |
-| PC2 | 16 GB | — | 1.10 | 1.25 | 9 | 0.45 |
-| PC3 | 32 GB | 8 GB | 1.80 | 2.45 | 13 | 0.60 |
-| PC4 | 16 GB | 4 GB | 1.35 | 1.75 | 11 | 0.45 |
+Values from `config.json`. Active power is PC1's metered average (20.53 W) times the power ratio.
 
-The model uses 16 seconds of base client work, 0.45 seconds of aggregation, a 30 W coordinator, ±10% performance jitter, and a configured grid factor of 0.675 kg CO₂/kWh. Reference input: 0.065 kWh over 190 minutes. PC1 uses its mean power anchor; other profiles use scenario ratios. Provenance files retain source details. GPU memory describes hardware profiles and does not enable GPU training.
+| Client | CPU | RAM | GPU VRAM | Speed ratio | Power ratio | Active W | Idle W | Network s | Source |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| PC1 | Intel Core i7-12700 | 8 GB | — | 1.00 | 1.00 | 20.5 | 7 | 0.30 | Meter, needs re-verification |
+| PC2 | Intel Core Ultra 5 235 | 16 GB | — | 1.10 | 4.20 | 86.2 | 9 | 0.45 | Meter, CIFAR-10 CPU, 3000 rounds |
+| PC3 | Intel Core Ultra 7 265K | 32 GB | 8 GB | 1.54 | 10.20 | 209.4 | 13 | 0.60 | Meter, CIFAR-10 CPU, 3000 rounds |
+| PC4 | Unknown | 16 GB | 4 GB | 1.35 | 1.75 | 35.9 | 11 | 0.45 | Assumed scenario |
 
-Round latency is the longest selected client completion time plus aggregation. Energy includes active work, idle clients, and the coordinator. Wh multiplied by the grid factor in kg CO₂/kWh gives grams CO₂. Sensitivity scenarios vary power by ±35% and duration scaling by ±30% for clients 2–4.
+Idle power and network time are assumptions for every node.
 
-Accuracy is computed on synthetic test data. Infrastructure latency, energy and carbon are modeled. Performance repeats vary timing draws while sharing data and the trained policy. The app reports the resulting trade-off without assuming RL beats every baseline.
+**Measured on the same CIFAR-10 FedAvg job:** PC3 finished 28.4% sooner than PC2 but used 73.9% more energy (0.480 kWh vs 0.276 kWh). Faster is not automatically greener.
 
-## Files and reproducibility
+The model uses 16 seconds of base client work, 0.45 seconds of aggregation, a 30 W coordinator, ±10% performance jitter, and a configured grid factor of 0.675 kg CO₂/kWh (CEA, FY 2025–26 Indian grid average). GPU memory describes hardware profiles and does not enable GPU training.
 
-- `results/`: full default experiment and offline `dashboard.html`.
-- `runs/<run id>/`: app experiments, each with its log and `run_parameters.json`.
-- `config.json`: infrastructure settings and input provenance.
-- `DEMO_GUIDE.md`: short demonstration sequence.
-- `reference/`: earlier reference material, separate from the current demo.
+**Formulas**
 
-Command-line run:
+- Round latency = longest selected client time (network + training) + aggregation.
+- Energy = active work + idle clients + coordinator, in Wh.
+- CO₂ (g) = Wh × grid factor (kg CO₂/kWh).
+- Sensitivity scenarios vary power by ±35% and duration scaling by ±30% for clients 2–4.
 
-```bash
-python run_project.py --rounds 20 --episodes 130 --repeats 5 --sensitivity 70
+Accuracy is computed on synthetic test data. Infrastructure latency, energy and carbon are modelled. The app reports the resulting trade-off without assuming RL beats every baseline.
+
+---
+
+## Project layout
+
+```
+.
+├── run_project.py        # full experiment from the command line
+├── demo_server.py        # local browser console
+├── config.json           # node profiles, meter readings, provenance
+├── fl_pipeline/          # engine: data, clients, FedAvg, energy model, schedulers, RL env
+├── hardware/             # real multi-PC run with Flower (see hardware/README.md)
+├── results/              # full default experiment and offline dashboard.html
+├── runs/<run id>/        # app experiments, each with its log and run_parameters.json
+├── paper/                # paper draft and figures
+├── docs/                 # experiment protocol and measurement plan
+├── DEMO_GUIDE.md         # short demonstration sequence
+└── reference/            # earlier reference material, separate from the current demo
 ```
 
-Additional flags: `--target 0.80`, `--local-epochs 2`, `--learning-rate 0.23`, `--seed 42`, `--latency-weight 0.018`, `--carbon-weight 0.32`, and `--output PATH`.
+---
 
-Checks: `python tests.py` and `python tests_demo.py`.
+## Checks
+
+```bash
+python tests.py
+python tests_demo.py
+```
 
 Close the console or press Ctrl+C there to stop the app. A browser tab alone does not execute Python. The offline dashboard keeps completed results available after the engine stops.
