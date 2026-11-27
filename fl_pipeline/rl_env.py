@@ -59,6 +59,10 @@ class FederatedRLEnv:
         val_data: Optional[Partition] = None,
         model: str = "numpy",
         torch_partitions: Optional[Sequence[Any]] = None,
+        slack_cap_exponent: Optional[float] = None,
+        slack_cap_min_speed: float = 0.4,
+        slack_cap_oracle: bool = False,
+        slack_cap_margin: float = 0.0,
     ) -> None:
         if model not in MODEL_CHOICES:
             raise ValueError(f"model must be one of {MODEL_CHOICES}, got {model!r}.")
@@ -75,6 +79,11 @@ class FederatedRLEnv:
         self.aggregation_seconds = float(aggregation_seconds)
         self.coordinator_power_w = float(coordinator_power_w)
         self.speed_jitter_fraction = float(speed_jitter_fraction)
+        # Slack-aware power capping: None keeps the original full-speed energy model.
+        self.slack_cap_exponent = slack_cap_exponent
+        self.slack_cap_min_speed = float(slack_cap_min_speed)
+        self.slack_cap_oracle = bool(slack_cap_oracle)
+        self.slack_cap_margin = float(slack_cap_margin)
 
         self.accuracy_weight = float(accuracy_weight)
         self.latency_weight = float(latency_weight)
@@ -289,6 +298,10 @@ class FederatedRLEnv:
             speed_multipliers=telemetry_speeds,
             power_scales=power_scales,
             allow_empty=True,
+            slack_cap_exponent=self.slack_cap_exponent,
+            slack_cap_min_speed=self.slack_cap_min_speed,
+            slack_cap_oracle=self.slack_cap_oracle,
+            slack_cap_margin=self.slack_cap_margin,
         )
 
         for i in trained_ids:
