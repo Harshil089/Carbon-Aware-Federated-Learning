@@ -138,6 +138,9 @@ def evaluate_scheduler(
         )
         _, reward, done, info = env.step(chosen)
         last_info = info
+        observe = getattr(scheduler, "observe", None)
+        if callable(observe):
+            observe(info.get("telemetry"), env.clients)
         round_records.append(
             {
                 "policy": scheduler.name,

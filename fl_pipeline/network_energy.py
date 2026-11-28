@@ -24,6 +24,7 @@ class ClientRoundTelemetry:
     total_kwh: float
     grid_kgco2_per_kwh: float
     co2_g: float
+    cap_fraction: float = 1.0
 
 
 @dataclass
@@ -58,6 +59,7 @@ def simulate_round_telemetry(
     slack_cap_min_speed: float = 0.4,
     slack_cap_oracle: bool = False,
     slack_cap_margin: float = 0.0,
+    slack_cap_predicted_train_s: Optional[Sequence[float]] = None,
 ) -> RoundTelemetry:
     """Compute parallel round latency, active/idle/coordinator energy, and per-client CO2.
 
@@ -85,6 +87,10 @@ def simulate_round_telemetry(
         real coordinator would have to, so jitter can make a capped client finish late and
         lengthen the round. slack_cap_margin aims each cap that fraction earlier than the
         predicted straggler finish, trading some saving for less round-time risk. With slack_cap_oracle=True f_i uses the realised times.
+        slack_cap_predicted_train_s (one full-speed train time per client) replaces the nominal
+        times when caps are set, for a coordinator that has measured its clients, for example
+        with SlackMatchedScheduler(online_timing=True). Each client's telemetry records the
+        speed fraction it ran at as cap_fraction.
     """
     n_clients = len(clients)
     selected_tuple = tuple(int(i) for i in selected_ids)
@@ -131,6 +137,8 @@ def simulate_round_telemetry(
     if slack_cap_exponent is not None and len(selected_tuple) > 1:
         if slack_cap_oracle:
             ref_tr = dict(t_tr)
+        elif slack_cap_predicted_train_s is not None:
+            ref_tr = {i: float(slack_cap_predicted_train_s[i]) for i in selected_tuple}
         else:
             ref_tr = {i: base_train_seconds / clients[i].relative_speed for i in selected_tuple}
         target = max(t_dl[i] + ref_tr[i] + t_ul[i] for i in selected_tuple) * (1.0 - float(slack_cap_margin))
@@ -185,6 +193,7 @@ def simulate_round_telemetry(
             total_kwh=node_kwh,
             grid_kgco2_per_kwh=ci,
             co2_g=node_co2_g,
+            cap_fraction=cap_frac[i],
         )
 
     total_wh = coord_wh + total_active_wh + total_idle_wh

@@ -170,8 +170,52 @@ sched = SlackMatchedScheduler(k=10, alpha=0.5, tradeoff_v=5.0, cap_exponent=2.64
 | `alpha` | `0.5` | Guaranteed share of the average participation rate (0 to 1) |
 | `tradeoff_v` | `5.0` | Weight on CO₂ against the fairness queue |
 | `cap_exponent` | `2.64` | Power-to-speed exponent used for pricing; `None` prices without capping |
+| `online_timing` | `False` | Learn each client's training time from the rounds it runs |
+| `timing_smoothing` | `0.3` | Weight of the newest measurement in that moving average |
 
 It also runs in the default experiment as **SlackMatched** with K = 2.
+
+#### Reproduce the 50-client results
+
+```bash
+pip install torch torchvision
+python scripts/reproduce_ccgrid50.py            # 8 seeds, 4 processes, about 1.5 hours on 4 cores
+python scripts/reproduce_ccgrid50.py --quick    # 2 seeds, 5 rounds: checks the setup in about a minute
+```
+
+The published per-seed results are already in `results/ccgrid50/`, and `--merge-only` rebuilds the summary from them in a second. A full run downloads MNIST, runs every policy in the table above plus the lowest-energy-10 set, both Q-learners and the two SMS ablations, and writes `results/ccgrid50/summary.md` with means and paired 95% confidence intervals. Runs are deterministic: seed 0 reproduces the published per-seed numbers exactly.
+
+#### Learning training times as it runs
+
+The scheduler and the caps both rely on each client's predicted training time. A profile can be wrong: a laptop throttles, another job shares the CPU, or the benchmark is old. With `online_timing=True` the scheduler starts from the profile and updates each client's time from every round it runs. Pass `scheduler.predicted_train_seconds(clients)` to `simulate_round_telemetry(slack_cap_predicted_train_s=...)` so the caps use the same estimates.
+
+`python scripts/eval_online_timing.py`: 50 clients, 100 rounds, 8 seeds, energy only and simulated. A random 20% of clients run at 0.6 times their profile speed:
+
+| Case | Slack-matched CO₂ | Round time | Late rounds |
+|---|---:|---:|---:|
+| Profiles right, fixed times | 122 g | 1,724 s | 0 |
+| Profiles right, learned times | 121 g (−1.2%) | 1,763 s | 0.1 |
+| 20% throttled, fixed times | 152 g | 2,544 s | 21.6 |
+| 20% throttled, learned times | 124 g (−18.7%) | 2,303 s | 7.5 |
+| 20% throttled from round 50, fixed | 137 g | 2,133 s | 10.6 |
+| 20% throttled from round 50, learned | 125 g (−8.9%) | 2,041 s | 3.9 |
+
+A late round is one that ends more than 10% after its slowest client would have finished uncapped. With random selection, learned times cut CO₂ by 15.5% in the throttled case, so the gain also comes from better caps, not only better selection.
+
+#### Hourly grid carbon per client
+
+`fl_pipeline.carbon_intensity` gives each client an hourly carbon-intensity trace (`CarbonIntensityTrace`, `ClientCarbonSchedule`). `SlackMatchedScheduler.select(..., grid_now=...)` prices clients at their current intensity, and `simulate_round_telemetry(grid_overrides=...)` measures with it. Load real hourly data with `CarbonIntensityTrace.from_csv(path, grams=True)`.
+
+`python scripts/eval_carbon_traces.py`: 50 clients spread over four regions, 1,500 rounds (about 7 hours), 8 seeds. The four regional traces are **synthetic** daily shapes (coal-heavy, solar-heavy, wind-heavy, hydro), not measured grids, and energy is simulated:
+
+| Pricing | CO₂ | vs one value for everyone |
+|---|---:|---:|
+| One value for every client (0.675 kg/kWh) | 1,031 g | |
+| Each region's daily mean | 957 g | −7.3% |
+| Each region's intensity right now | 948 g | −7.9% |
+| Random selection | 1,383 g | +34.0% |
+
+Knowing which grid each client is on is what saves carbon. Knowing the hour adds only 0.7% on these traces, which is not significant (95% CI −2.7% to +1.3%), because the fairness queue still makes every region train.
 
 ---
 

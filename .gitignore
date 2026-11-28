@@ -22,3 +22,7 @@ runs/
 .impeccable/review/
 .impeccable/config.local.json
 .vercel
+
+# Downloaded datasets and quick-check output
+data/mnist/
+results/ccgrid50_quick/

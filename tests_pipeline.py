@@ -4,10 +4,14 @@ Run: .venv/bin/python tests_pipeline.py
 """
 from __future__ import annotations
 
+import os
+import tempfile
 import unittest
 import numpy as np
 
 from fl_pipeline import (
+    CarbonIntensityTrace,
+    ClientCarbonSchedule,
     FairnessGiniScheduler,
     FastestClientScheduler,
     FederatedClient,
@@ -38,6 +42,7 @@ from fl_pipeline import (
     simulate_round_telemetry,
     softmax_probs,
 )
+from fl_pipeline.carbon_intensity import synthetic_region_traces
 from fl_pipeline.multiseed import compute_hypervolume_2d, run_multiseed_experiment
 from fl_pipeline.torch_fl import (
     DQNScheduler,
@@ -261,6 +266,117 @@ class TestPipelineLayers(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             SlackMatchedScheduler(alpha=1.5)
+
+    def test_slack_matched_online_timing(self) -> None:
+        base = default_clients_from_config()
+        clients = [
+            FederatedClient(
+                client_id=i, name=f"{base[i % 4].name}_{i}", ram_gb=16, gpu_vram_gb=0,
+                relative_speed=base[i % 4].relative_speed, active_power_w=base[i % 4].active_power_w,
+                idle_power_w=base[i % 4].idle_power_w, bandwidth_mbps=100.0,
+                grid_kgco2_per_kwh=base[i % 4].grid_kgco2_per_kwh,
+                base_network_latency_s=base[i % 4].base_network_latency_s,
+            )
+            for i in range(8)
+        ]
+        nominal = np.array([16.0 / c.relative_speed for c in clients])
+        # caps from predicted times equal to the profiles match the default; cap_fraction is recorded
+        ids = [0, 2, 5, 7]
+        mult = [1.0, 1.3, 0.9, 1.0]
+        kw = dict(speed_multipliers=mult, slack_cap_exponent=2.64, slack_cap_margin=0.1)
+        sub = [clients[i] for i in ids]
+        default = simulate_round_telemetry(sub, list(range(4)), **kw)
+        same = simulate_round_telemetry(sub, list(range(4)), slack_cap_predicted_train_s=nominal[ids], **kw)
+        self.assertAlmostEqual(default.total_co2_g, same.total_co2_g, places=9)
+        for j in range(4):
+            rec = default.per_client[j]
+            self.assertLessEqual(rec.cap_fraction, 1.0)
+            self.assertAlmostEqual(rec.t_train_s * rec.cap_fraction, nominal[ids[j]] * mult[j], places=9)
+        self.assertLess(min(default.per_client[j].cap_fraction for j in range(4)), 1.0)
+
+        # off by default: observe changes nothing
+        fixed = SlackMatchedScheduler(k=4)
+        fixed.observe(default, sub)
+        np.testing.assert_allclose(fixed.predicted_train_seconds(clients), nominal)
+
+        # online: a client that is really 2x slower than its profile is learned within a few rounds
+        online = SlackMatchedScheduler(k=4, online_timing=True, timing_smoothing=0.5)
+        np.testing.assert_allclose(online.predicted_train_seconds(clients), nominal)
+        slow = 0
+        for r in range(12):
+            sel = sorted(set(online.select(clients, round_idx=r)) | {slow})[:5]
+            m = [2.0 if i == slow else 1.0 for i in sel]
+            pred = online.predicted_train_seconds(clients)[sel]
+            tel = simulate_round_telemetry(
+                [clients[i] for i in sel], list(range(len(sel))), speed_multipliers=m,
+                slack_cap_exponent=2.64, slack_cap_margin=0.1, slack_cap_predicted_train_s=pred,
+            )
+            online.observe(tel, clients)  # records are keyed 0..k-1 and mapped back by client_id
+        est = online.predicted_train_seconds(clients)
+        self.assertAlmostEqual(est[slow] / nominal[slow], 2.0, delta=0.01)
+        others = [i for i in range(8) if i != slow and est[i] != nominal[i]]
+        for i in others:
+            self.assertAlmostEqual(est[i] / nominal[i], 1.0, delta=0.01)
+        # pricing now uses the learned times
+        self.assertNotAlmostEqual(
+            online.predict_round_co2_g(clients, (0, 1, 2, 3)), fixed.predict_round_co2_g(clients, (0, 1, 2, 3)),
+            places=3,
+        )
+        online.reset_timing()
+        np.testing.assert_allclose(online.predicted_train_seconds(clients), nominal)
+        with self.assertRaises(ValueError):
+            SlackMatchedScheduler(online_timing=True, timing_smoothing=0.0)
+
+    def test_carbon_intensity_traces_and_live_pricing(self) -> None:
+        tr = CarbonIntensityTrace("x", [0.2, 0.4, 0.6])
+        self.assertAlmostEqual(tr.at(0), 0.2)
+        self.assertAlmostEqual(tr.at(1800), 0.3)  # halfway between hour 0 and hour 1
+        self.assertAlmostEqual(tr.at(2.5 * 3600), 0.4)  # wraps from the last hour to the first
+        self.assertAlmostEqual(tr.at(3 * 3600), 0.2)
+        self.assertAlmostEqual(tr.mean(), 0.4)
+        with self.assertRaises(ValueError):
+            CarbonIntensityTrace("bad", [0.1, -0.2])
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ci.csv")
+            with open(path, "w") as fh:
+                fh.write("timestamp,carbon_intensity\n2026-01-01T00,250\n2026-01-01T01,150\n")
+            loaded = CarbonIntensityTrace.from_csv(path, grams=True)
+            self.assertEqual(loaded.hours, 2)
+            self.assertAlmostEqual(loaded.at(0), 0.25)
+        regions = synthetic_region_traces()
+        self.assertEqual(set(regions), {"coal_heavy", "solar_heavy", "wind_heavy", "hydro"})
+        self.assertTrue(all(r.provenance == "SYNTHETIC_ILLUSTRATIVE" for r in regions.values()))
+        solar = regions["solar_heavy"]
+        self.assertLess(solar.at(12 * 3600), solar.at(0))  # cleaner at noon than at midnight
+        sched = ClientCarbonSchedule([tr, solar], start_offset_s=3600)
+        np.testing.assert_allclose(sched.intensities(0), [0.4, solar.at(3600)])
+        np.testing.assert_allclose(sched.means(), [0.4, solar.mean()])
+
+        base = default_clients_from_config()
+        clients = [
+            FederatedClient(
+                client_id=i, name=f"c{i}", ram_gb=16, gpu_vram_gb=0, relative_speed=base[i % 4].relative_speed,
+                active_power_w=base[i % 4].active_power_w, idle_power_w=base[i % 4].idle_power_w,
+                bandwidth_mbps=100.0, grid_kgco2_per_kwh=0.675,
+                base_network_latency_s=base[i % 4].base_network_latency_s,
+            )
+            for i in range(8)
+        ]
+        sms = SlackMatchedScheduler(k=2, alpha=0.0)
+        # prices follow grid_now and match the energy model with the same overrides
+        grid = np.full(8, 0.675)
+        grid[[1, 5]] = 0.01
+        sel = (1, 5)
+        tel = simulate_round_telemetry(
+            [clients[i] for i in sel], [0, 1], speed_multipliers=[1.0, 1.0], grid_overrides=grid[list(sel)],
+            slack_cap_exponent=2.64, slack_cap_margin=0.1,
+        )
+        self.assertAlmostEqual(sms.predict_round_co2_g(clients, sel, grid_now=grid), tel.total_co2_g, places=6)
+        # with fairness off, the two near-zero-carbon clients win once grid_now says so
+        self.assertEqual(sms.select(clients, round_idx=0, grid_now=grid), (1, 5))
+        self.assertNotEqual(sms.select(clients, round_idx=0), (1, 5))
+        with self.assertRaises(ValueError):
+            sms.select(clients, round_idx=0, grid_now=[0.1, 0.2])
 
     def test_layer6_rl_environment_and_constraints(self) -> None:
         parts, test_data = make_federated_dataset(n_clients=4, mode="dirichlet", alpha=0.5, seed=42)

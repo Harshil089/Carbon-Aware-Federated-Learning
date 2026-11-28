@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from .clients import FederatedClient
@@ -254,6 +254,15 @@ class SlackMatchedScheduler(BaseScheduler):
 
     Pricing mirrors simulate_round_telemetry (participants plus coordinator, predicted
     jitter-free times); the queues assume every selected client trains.
+
+    With ``online_timing=True`` the predicted full-speed train time of each client starts at its
+    profile (``base_train_seconds / relative_speed``) and is updated after every round from what
+    the client actually took, through :meth:`observe`, as an exponential moving average with
+    weight ``timing_smoothing``. A client that turns out slower than its profile (throttling,
+    background load, an old profile) is then priced, and capped, by its real speed. Pass
+    :meth:`predicted_train_seconds` to ``simulate_round_telemetry(slack_cap_predicted_train_s=...)``
+    so the caps use the same estimates. Learned times are kept across episodes; call
+    :meth:`reset_timing` to forget them.
     """
 
     name = "SlackMatched"
@@ -270,9 +279,13 @@ class SlackMatchedScheduler(BaseScheduler):
         cap_exponent: Optional[float] = 2.64,
         cap_margin: float = 0.10,
         cap_min_speed: float = 0.4,
+        online_timing: bool = False,
+        timing_smoothing: float = 0.3,
     ) -> None:
         if not 0.0 <= alpha <= 1.0:
             raise ValueError("alpha must be in [0, 1].")
+        if not 0.0 < timing_smoothing <= 1.0:
+            raise ValueError("timing_smoothing must be in (0, 1].")
         if tradeoff_v < 0:
             raise ValueError("tradeoff_v must be >= 0.")
         self.k = int(k)
@@ -286,13 +299,73 @@ class SlackMatchedScheduler(BaseScheduler):
         self.cap_margin = float(cap_margin)
         self.cap_min_speed = float(cap_min_speed)
         self.queues: Optional[np.ndarray] = None
+        self.online_timing = bool(online_timing)
+        self.timing_smoothing = float(timing_smoothing)
+        self.train_estimates: Optional[np.ndarray] = None
 
-    def _profile(self, clients: Sequence[FederatedClient]) -> Tuple[np.ndarray, ...]:
-        tr = np.array([self.base_train_seconds / c.relative_speed for c in clients], dtype=float)
+    def _nominal_train(self, clients: Sequence[FederatedClient]) -> np.ndarray:
+        return np.array([self.base_train_seconds / c.relative_speed for c in clients], dtype=float)
+
+    def predicted_train_seconds(self, clients: Sequence[FederatedClient]) -> np.ndarray:
+        """Full-speed train time (s) per client that selection and capping use now."""
+        if (
+            self.online_timing
+            and self.train_estimates is not None
+            and len(self.train_estimates) == len(clients)
+        ):
+            return self.train_estimates.copy()
+        return self._nominal_train(clients)
+
+    def reset_timing(self) -> None:
+        """Forget learned train times and go back to the client profiles."""
+        self.train_estimates = None
+
+    def observe(self, telemetry: Any, clients: Optional[Sequence[FederatedClient]] = None) -> None:
+        """Update train-time estimates from a round's telemetry (no-op unless online_timing).
+
+        A capped client ran at ``cap_fraction`` of full speed, so its full-speed time is
+        ``t_train_s * cap_fraction``. Telemetry from simulate_round_telemetry carries both.
+        """
+        if not self.online_timing or telemetry is None:
+            return
+        per_client = getattr(telemetry, "per_client", None) or {}
+        selected = getattr(telemetry, "selected_ids", ())
+        if self.train_estimates is None:
+            if clients is not None:
+                self.train_estimates = self._nominal_train(clients)
+            else:
+                return
+        # telemetry may cover only the selected clients, so map records back by client_id
+        position = {int(c.client_id): j for j, c in enumerate(clients)} if clients is not None else None
+        b = self.timing_smoothing
+        for key in selected:
+            rec = per_client.get(int(key))
+            if rec is None:
+                continue
+            j = position.get(int(rec.client_id)) if position is not None else int(key)
+            if j is None or not 0 <= j < len(self.train_estimates):
+                continue
+            full = float(rec.t_train_s) * float(getattr(rec, "cap_fraction", 1.0))
+            if full > 0 and np.isfinite(full):
+                self.train_estimates[j] = (1.0 - b) * self.train_estimates[j] + b * full
+
+    def _profile(
+        self, clients: Sequence[FederatedClient], grid_now: Optional[Sequence[float]] = None
+    ) -> Tuple[np.ndarray, ...]:
+        if self.online_timing and (
+            self.train_estimates is None or len(self.train_estimates) != len(clients)
+        ):
+            self.train_estimates = self._nominal_train(clients)
+        tr = self.predicted_train_seconds(clients)
         net = np.array([c.base_network_latency_s for c in clients], dtype=float)
         act = np.array([c.active_power_w for c in clients], dtype=float)
         idle = np.array([c.idle_power_w for c in clients], dtype=float)
-        grid = np.array([c.grid_kgco2_per_kwh for c in clients], dtype=float)
+        if grid_now is not None:
+            grid = np.asarray(grid_now, dtype=float)
+            if grid.shape != (len(clients),):
+                raise ValueError("grid_now needs one carbon intensity per client.")
+        else:
+            grid = np.array([c.grid_kgco2_per_kwh for c in clients], dtype=float)
         return tr, net, act, idle, grid
 
     def _cap_fractions(self, ids: np.ndarray, deadline: float, prof: Tuple[np.ndarray, ...]) -> np.ndarray:
@@ -315,12 +388,17 @@ class SlackMatchedScheduler(BaseScheduler):
         wh = (power * train_s + idle[ids] * np.maximum(0.0, latency - train_s)) / 3600.0
         return wh * grid[ids]
 
-    def predict_round_co2_g(self, clients: Sequence[FederatedClient], selected: Sequence[int]) -> float:
+    def predict_round_co2_g(
+        self,
+        clients: Sequence[FederatedClient],
+        selected: Sequence[int],
+        grid_now: Optional[Sequence[float]] = None,
+    ) -> float:
         """Predicted round CO2 (g) for a subset, participants plus coordinator, without jitter."""
         ids = np.asarray(list(selected), dtype=int)
         if len(ids) == 0:
             return 0.0
-        prof = self._profile(clients)
+        prof = self._profile(clients, grid_now)
         return self._subset_co2(ids, prof)
 
     def _subset_co2(self, ids: np.ndarray, prof: Tuple[np.ndarray, ...]) -> float:
@@ -340,14 +418,18 @@ class SlackMatchedScheduler(BaseScheduler):
         participation_counts: Optional[Sequence[int]] = None,
         acc: float = 0.0,
         max_rounds: int = 20,
+        grid_now: Optional[Sequence[float]] = None,
     ) -> Tuple[int, ...]:
+        """Pick the round's clients. ``grid_now`` gives each client's current carbon intensity
+        (kg CO2/kWh), for example from ClientCarbonSchedule.intensities; otherwise each
+        client's fixed grid_kgco2_per_kwh is used."""
         n = len(clients)
         num_select = min(n, self.k if k is None else int(k))
         if round_idx == 0 or self.queues is None or len(self.queues) != n:
             self.queues = np.zeros(n, dtype=float)
         if num_select <= 0:
             return tuple()
-        prof = self._profile(clients)
+        prof = self._profile(clients, grid_now)
         finish = prof[0] + prof[1]
         best: Optional[np.ndarray] = None
         best_obj = np.inf

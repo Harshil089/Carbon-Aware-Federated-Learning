@@ -1,4 +1,5 @@
 """Modular 8-Layer Federated Learning + Multi-Objective RL (MORL) Pipeline."""
+from .carbon_intensity import CarbonIntensityTrace, ClientCarbonSchedule, synthetic_region_traces
 from .clients import (
     FederatedClient,
     LocalTrainResult,
@@ -43,6 +44,8 @@ from .schedulers import (
 
 __all__ = [
     "BaseScheduler",
+    "CarbonIntensityTrace",
+    "ClientCarbonSchedule",
     "ClientRoundTelemetry",
     "FairnessGiniScheduler",
     "FastestClientScheduler",
@@ -80,4 +83,5 @@ __all__ = [
     "run_pipeline_experiment",
     "simulate_round_telemetry",
     "softmax_probs",
+    "synthetic_region_traces",
 ]
