@@ -16,6 +16,7 @@ from fl_pipeline import (
     MORLSweepPoint,
     RandomScheduler,
     RoundRobinScheduler,
+    SlackMatchedScheduler,
     TabularQLearningScheduler,
     WeightedHeuristicScheduler,
     build_clients_from_telemetry,
@@ -199,6 +200,68 @@ class TestPipelineLayers(unittest.TestCase):
         self.assertEqual([p.preference_name for p in frontier], ["OptA", "OptB"])
 
     # --- Layer 6: FederatedRLEnv ---
+    def test_slack_matched_scheduler(self) -> None:
+        parts, _ = make_federated_dataset(n_clients=4, mode="dirichlet", alpha=0.5, seed=42)
+        base = default_clients_from_config(partitions=parts)
+        # 20 clients cycling through the four configured node profiles
+        clients = [
+            FederatedClient(
+                client_id=i, name=f"{base[i % 4].name}_{i}", ram_gb=16, gpu_vram_gb=0,
+                relative_speed=base[i % 4].relative_speed, active_power_w=base[i % 4].active_power_w,
+                idle_power_w=base[i % 4].idle_power_w, bandwidth_mbps=100.0,
+                grid_kgco2_per_kwh=base[i % 4].grid_kgco2_per_kwh,
+                base_network_latency_s=base[i % 4].base_network_latency_s,
+            )
+            for i in range(20)
+        ]
+        sms = SlackMatchedScheduler(k=4, alpha=0.5, tradeoff_v=5.0)
+        counts = np.zeros(20, dtype=int)
+        rounds = 200
+        for r in range(rounds):
+            sel = sms.select(clients, round_idx=r)
+            self.assertEqual(len(sel), 4)
+            self.assertEqual(len(set(sel)), 4)
+            self.assertTrue(all(0 <= i < 20 for i in sel))
+            counts[list(sel)] += 1
+        # Lyapunov guarantee: every client gets at least alpha * k / n of the rounds, minus a backlog
+        floor = 0.5 * 4 / 20 * rounds
+        self.assertGreaterEqual(int(counts.min()), int(floor) - 10)
+        # with alpha=1 participation is nearly equal
+        eq = SlackMatchedScheduler(k=4, alpha=1.0, tradeoff_v=5.0)
+        eq_counts = np.zeros(20, dtype=int)
+        for r in range(rounds):
+            eq_counts[list(eq.select(clients, round_idx=r))] += 1
+        self.assertLess(compute_gini(eq_counts), 0.1)
+        # round_idx 0 resets the queues
+        sms.select(clients, round_idx=0)
+        self.assertLessEqual(float(np.max(sms.queues)), 0.5 * 4 / 20 + 1e-9)
+
+        # Pricing matches the energy model with no jitter, capped and uncapped
+        mixed = (0, 1, 2, 3)
+        capped = simulate_round_telemetry(
+            [clients[i] for i in mixed], list(range(4)), speed_multipliers=[1.0] * 4,
+            slack_cap_exponent=2.64, slack_cap_margin=0.10, slack_cap_min_speed=0.4,
+        )
+        self.assertAlmostEqual(sms.predict_round_co2_g(clients, mixed), capped.total_co2_g, places=6)
+        flat = SlackMatchedScheduler(k=4, cap_exponent=None)
+        uncapped = simulate_round_telemetry(
+            [clients[i] for i in mixed], list(range(4)), speed_multipliers=[1.0] * 4
+        )
+        self.assertAlmostEqual(flat.predict_round_co2_g(clients, mixed), uncapped.total_co2_g, places=6)
+        self.assertLess(capped.total_co2_g, uncapped.total_co2_g)
+
+        # alpha=0 with a carbon-only objective picks the cheapest feasible round, which beats
+        # pricing every client with the uncapped model
+        greedy = SlackMatchedScheduler(k=4, alpha=0.0, tradeoff_v=1.0)
+        flat_greedy = SlackMatchedScheduler(k=4, alpha=0.0, tradeoff_v=1.0, cap_exponent=None)
+        g_sel = greedy.select(clients, round_idx=0)
+        f_sel = flat_greedy.select(clients, round_idx=0)
+        self.assertLessEqual(
+            greedy.predict_round_co2_g(clients, g_sel), greedy.predict_round_co2_g(clients, f_sel) + 1e-12
+        )
+        with self.assertRaises(ValueError):
+            SlackMatchedScheduler(alpha=1.5)
+
     def test_layer6_rl_environment_and_constraints(self) -> None:
         parts, test_data = make_federated_dataset(n_clients=4, mode="dirichlet", alpha=0.5, seed=42)
         clients = default_clients_from_config(partitions=parts)
@@ -311,7 +374,8 @@ class TestPipelineLayers(unittest.TestCase):
             use_calibrated_telemetry=True,
             seed=42,
         )
-        self.assertEqual(len(exp["policies"]), 7)
+        self.assertEqual(len(exp["policies"]), 8)
+        self.assertIn("SlackMatched", [p.policy_name for p in exp["policies"]])
         self.assertGreaterEqual(len(exp["pareto_policies"]), 1)
         self.assertEqual(len(exp["morl_sweep"]), 5)
         self.assertGreaterEqual(len(exp["pareto_morl"]), 1)
@@ -419,8 +483,9 @@ class TestPipelineLayers(unittest.TestCase):
             q_episodes=8,
             include_dqn=True,
         )
-        self.assertEqual(len(res["policies"]), 8)
+        self.assertEqual(len(res["policies"]), 9)
         self.assertIn("DQN", res["policies"])
+        self.assertIn("SlackMatched", res["policies"])
         self.assertEqual(len(res["ref_point"]), 2)
         self.assertGreater(res["hypervolume"], 0.0)
         self.assertEqual(len(res["per_seed_hypervolumes"]), 3)

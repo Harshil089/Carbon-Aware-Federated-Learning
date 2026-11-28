@@ -15,6 +15,7 @@ from .rl_env import MODEL_CHOICES, FederatedRLEnv, compute_gini
 from .schedulers import (
     BaseScheduler,
     FairnessGiniScheduler,
+    SlackMatchedScheduler,
     FastestClientScheduler,
     LowestCarbonScheduler,
     MORLSweepPoint,
@@ -278,6 +279,7 @@ def run_pipeline_experiment(
         LowestCarbonScheduler(k=2),
         WeightedHeuristicScheduler(k=2),
         FairnessGiniScheduler(k=2),
+        SlackMatchedScheduler(k=2, cap_exponent=env.slack_cap_exponent),
         q_scheduler,
     ]
 

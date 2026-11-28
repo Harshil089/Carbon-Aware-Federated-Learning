@@ -235,6 +235,142 @@ class FairnessGiniScheduler(BaseScheduler):
         return tuple(chosen)
 
 
+class SlackMatchedScheduler(BaseScheduler):
+    """Slack-matched selection: cap-aware client pricing with Lyapunov participation guarantees.
+
+    Under slack-aware power capping a client's round energy depends on the round deadline, which
+    the slowest selected client sets: a fast, power-hungry client is cheap in a round that a slow
+    client holds up, because it can run capped. The cost of a subset is therefore not a sum of
+    fixed per-client costs. Each round this scheduler tries every candidate deadline (each
+    client's predicted finish time), prices every client that can finish by it at its capped CO2,
+    keeps the k clients with the lowest ``tradeoff_v * co2_i - queue_i``, and returns the subset
+    whose realised objective is lowest. This solves the per-round problem exactly in O(n^2 log n).
+
+    ``queue_i`` is a Lyapunov virtual queue of participation debt,
+    ``queue_i <- max(0, queue_i + alpha * k / n - x_i)``, which guarantees that in the long run
+    every client trains at least ``alpha`` times the average participation rate. Larger
+    ``tradeoff_v`` favours carbon; smaller favours fairness. With ``cap_exponent=None`` clients
+    are priced with the uncapped energy model instead.
+
+    Pricing mirrors simulate_round_telemetry (participants plus coordinator, predicted
+    jitter-free times); the queues assume every selected client trains.
+    """
+
+    name = "SlackMatched"
+
+    def __init__(
+        self,
+        k: int = 2,
+        alpha: float = 0.5,
+        tradeoff_v: float = 5.0,
+        base_train_seconds: float = 16.0,
+        aggregation_seconds: float = 0.45,
+        coordinator_power_w: float = 30.0,
+        coordinator_grid_kgco2_per_kwh: float = 0.675,
+        cap_exponent: Optional[float] = 2.64,
+        cap_margin: float = 0.10,
+        cap_min_speed: float = 0.4,
+    ) -> None:
+        if not 0.0 <= alpha <= 1.0:
+            raise ValueError("alpha must be in [0, 1].")
+        if tradeoff_v < 0:
+            raise ValueError("tradeoff_v must be >= 0.")
+        self.k = int(k)
+        self.alpha = float(alpha)
+        self.tradeoff_v = float(tradeoff_v)
+        self.base_train_seconds = float(base_train_seconds)
+        self.aggregation_seconds = float(aggregation_seconds)
+        self.coordinator_power_w = float(coordinator_power_w)
+        self.coordinator_grid = float(coordinator_grid_kgco2_per_kwh)
+        self.cap_exponent = cap_exponent
+        self.cap_margin = float(cap_margin)
+        self.cap_min_speed = float(cap_min_speed)
+        self.queues: Optional[np.ndarray] = None
+
+    def _profile(self, clients: Sequence[FederatedClient]) -> Tuple[np.ndarray, ...]:
+        tr = np.array([self.base_train_seconds / c.relative_speed for c in clients], dtype=float)
+        net = np.array([c.base_network_latency_s for c in clients], dtype=float)
+        act = np.array([c.active_power_w for c in clients], dtype=float)
+        idle = np.array([c.idle_power_w for c in clients], dtype=float)
+        grid = np.array([c.grid_kgco2_per_kwh for c in clients], dtype=float)
+        return tr, net, act, idle, grid
+
+    def _cap_fractions(self, ids: np.ndarray, deadline: float, prof: Tuple[np.ndarray, ...]) -> np.ndarray:
+        tr, net = prof[0], prof[1]
+        if self.cap_exponent is None or len(ids) <= 1:
+            return np.ones(len(ids))
+        budget = deadline * (1.0 - self.cap_margin) - net[ids]
+        return np.clip(tr[ids] / np.maximum(budget, 1e-9), self.cap_min_speed, 1.0)
+
+    def _client_co2(
+        self, ids: np.ndarray, deadline: float, latency: float, prof: Tuple[np.ndarray, ...]
+    ) -> np.ndarray:
+        tr, _, act, idle, grid = prof
+        f = self._cap_fractions(ids, deadline, prof)
+        if self.cap_exponent is not None:
+            power = idle[ids] + (act[ids] - idle[ids]) * f ** float(self.cap_exponent)
+        else:
+            power = act[ids]
+        train_s = tr[ids] / f
+        wh = (power * train_s + idle[ids] * np.maximum(0.0, latency - train_s)) / 3600.0
+        return wh * grid[ids]
+
+    def predict_round_co2_g(self, clients: Sequence[FederatedClient], selected: Sequence[int]) -> float:
+        """Predicted round CO2 (g) for a subset, participants plus coordinator, without jitter."""
+        ids = np.asarray(list(selected), dtype=int)
+        if len(ids) == 0:
+            return 0.0
+        prof = self._profile(clients)
+        return self._subset_co2(ids, prof)
+
+    def _subset_co2(self, ids: np.ndarray, prof: Tuple[np.ndarray, ...]) -> float:
+        tr, net = prof[0], prof[1]
+        deadline = float(np.max(tr[ids] + net[ids]))
+        f = self._cap_fractions(ids, deadline, prof)
+        latency = float(np.max(net[ids] + tr[ids] / f)) + self.aggregation_seconds
+        per = self._client_co2(ids, deadline, latency, prof)
+        coord = self.coordinator_power_w * latency / 3600.0 * self.coordinator_grid
+        return float(per.sum() + coord)
+
+    def select(
+        self,
+        clients: Sequence[FederatedClient],
+        round_idx: int = 0,
+        k: Optional[int] = None,
+        participation_counts: Optional[Sequence[int]] = None,
+        acc: float = 0.0,
+        max_rounds: int = 20,
+    ) -> Tuple[int, ...]:
+        n = len(clients)
+        num_select = min(n, self.k if k is None else int(k))
+        if round_idx == 0 or self.queues is None or len(self.queues) != n:
+            self.queues = np.zeros(n, dtype=float)
+        if num_select <= 0:
+            return tuple()
+        prof = self._profile(clients)
+        finish = prof[0] + prof[1]
+        best: Optional[np.ndarray] = None
+        best_obj = np.inf
+        for deadline in np.unique(finish):
+            feasible = np.flatnonzero(finish <= deadline + 1e-9)
+            if len(feasible) < num_select:
+                continue
+            price = self._client_co2(
+                feasible, float(deadline), float(deadline) + self.aggregation_seconds, prof
+            )
+            score = self.tradeoff_v * price - self.queues[feasible]
+            chosen = feasible[np.argsort(score, kind="stable")[:num_select]]
+            # the chosen subset may finish before `deadline`, so score it at its own deadline
+            obj = self.tradeoff_v * self._subset_co2(chosen, prof) - float(self.queues[chosen].sum())
+            if obj < best_obj - 1e-12:
+                best, best_obj = chosen, obj
+        assert best is not None  # the largest deadline is always feasible
+        x = np.zeros(n, dtype=float)
+        x[best] = 1.0
+        self.queues = np.maximum(0.0, self.queues + self.alpha * num_select / n - x)
+        return tuple(sorted(int(i) for i in best))
+
+
 class TabularQLearningScheduler(BaseScheduler):
     """Tabular epsilon-greedy Q-learning scheduler over combinatorial client subsets."""
 

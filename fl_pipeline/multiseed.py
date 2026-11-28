@@ -17,6 +17,7 @@ from .rl_env import FederatedRLEnv
 from .schedulers import (
     BaseScheduler,
     FairnessGiniScheduler,
+    SlackMatchedScheduler,
     FastestClientScheduler,
     LowestCarbonScheduler,
     RandomScheduler,
@@ -224,6 +225,7 @@ def run_multiseed_experiment(
             LowestCarbonScheduler(k=2),
             WeightedHeuristicScheduler(k=2),
             FairnessGiniScheduler(k=2),
+            SlackMatchedScheduler(k=2, cap_exponent=env.slack_cap_exponent),
             q_scheduler,
         ]
         if include_dqn:

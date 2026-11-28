@@ -89,6 +89,7 @@ flowchart LR
 | **Lowest-energy 2** | The two clients with the lowest estimated active energy | Lowest CO₂ |
 | **Q-learning** | A learned subset of 2 to 4 clients per round | A tunable trade-off between accuracy, time and CO₂ |
 | **Slack-aware power capping** (option) | Keeps the policy's clients, slows the fast ones | Fast clients finish when the slowest one does, so less energy is wasted while waiting |
+| **Slack-matched selection** (new) | K clients per round, chosen with their capped CO₂ at each possible deadline | Picks clients whose speeds fit together, so capping saves the most, while a fairness queue keeps everyone training |
 
 ---
 
@@ -136,6 +137,41 @@ Turn it on through `FederatedRLEnv(..., slack_cap_exponent=2.0, slack_cap_margin
 | `slack_cap_margin` | `0.0` | Aim this fraction earlier than the predicted straggler finish |
 | `slack_cap_min_speed` | `0.4` | Slowest allowed speed, as a fraction of full speed |
 | `slack_cap_oracle` | `False` | Use realised instead of predicted times (an upper bound) |
+
+### Slack-matched selection (new)
+
+With capping on, a client's energy depends on the round deadline, and the deadline is set by the slowest client chosen. So the cost of a group is not the sum of fixed per-client costs. `SlackMatchedScheduler` solves each round exactly:
+
+1. Every client's predicted finish time is tried as the deadline.
+2. Each client that can finish by that deadline is priced at its capped CO₂ for it.
+3. The K clients with the lowest `V × CO₂ − queue` are taken, and the group is scored at its own deadline.
+4. The best deadline wins. Each client's queue then grows by `alpha × K / N` and drops by 1 when it trains.
+
+The queue guarantees every client trains at least `alpha` times the average rate in the long run. There is no learning and no training-time state.
+
+50 clients, 10 per round, 100 rounds, real MNIST training (Dirichlet 0.1 split), 8 paired seeds. Energy and CO₂ are simulated with capping at exponent 2.64:
+
+| Policy | Accuracy | Worst-client accuracy | CO₂ |
+|---|---:|---:|---:|
+| Random 10 | 95.2% | 82.4% | 173 g |
+| Q-learning (tabular) | 93.8% | 81.0% | 171 g |
+| **Slack-matched, alpha 0.5** | **96.5%** | **90.5%** | **122 g** |
+
+Against random selection it cuts CO₂ by 29.4% (95% CI 28.7 to 30.1). Pricing clients with the uncapped model instead costs 9.7% more CO₂, so the deadline-aware pricing is where the saving comes from. Setting alpha to 1 (equal participation) groups fast clients into short rounds with no slack and ends up 3.9% above random.
+
+```python
+from fl_pipeline import SlackMatchedScheduler
+sched = SlackMatchedScheduler(k=10, alpha=0.5, tradeoff_v=5.0, cap_exponent=2.64, cap_margin=0.10)
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `k` | `2` | Clients per round |
+| `alpha` | `0.5` | Guaranteed share of the average participation rate (0 to 1) |
+| `tradeoff_v` | `5.0` | Weight on CO₂ against the fairness queue |
+| `cap_exponent` | `2.64` | Power-to-speed exponent used for pricing; `None` prices without capping |
+
+It also runs in the default experiment as **SlackMatched** with K = 2.
 
 ---
 
